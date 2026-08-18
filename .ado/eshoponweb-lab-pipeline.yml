@@ -1,0 +1,92 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  azureServiceConnection: 'azure-subs'
+  acrName: 'crwlnfyb3limcpq'
+  acrLoginServer: 'crwlnfyb3limcpq.azurecr.io'
+  imageRepository: 'eshopweb'
+  dockerfilePath: 'src/Web/Dockerfile.optimized'
+  buildContext: '.'
+  resourceGroup: 'rg-eshop-iac-lab'
+  webAppName: 'eshopweb-pipeline-julia42'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+
+# ---------------------------------------------------------
+# STAGE 1: Build - Docker Image bauen und nach ACR pushen
+# ---------------------------------------------------------
+- stage: Build
+  displayName: 'Build and Push Docker Image'
+  jobs:
+  - job: BuildAndPush
+    displayName: 'Build and Push'
+    steps:
+    - task: AzureCLI@2
+      displayName: 'ACR Login, Build und Push'
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          az acr login --name $(acrName)
+
+          docker build --pull \
+            -t $(acrLoginServer)/$(imageRepository):$(imageTag) \
+            -t $(acrLoginServer)/$(imageRepository):latest \
+            -f $(dockerfilePath) \
+            $(buildContext)
+
+          docker push $(acrLoginServer)/$(imageRepository):$(imageTag)
+          docker push $(acrLoginServer)/$(imageRepository):latest
+
+# ---------------------------------------------------------
+# STAGE 2: Deploy - Bicep deployen (mit Approval-Gate)
+# ---------------------------------------------------------
+- stage: Deploy
+  displayName: 'Deploy to Azure App Service'
+  dependsOn: Build
+  jobs:
+  - deployment: DeployWebApp
+    displayName: 'Deploy Web App via Bicep'
+    environment: 'eshop-lab-production' # Environment mit Approval-Check in ADO konfigurieren
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureResourceManagerTemplateDeployment@3
+            displayName: 'Deploy App Service using Bicep'
+            inputs:
+              deploymentScope: 'Resource Group'
+              azureResourceManagerConnection: $(azureServiceConnection)
+              subscriptionId: '72c6e132-ad69-4105-a7b0-21499f7f6a7b'
+              action: 'Create Or Update Resource Group'
+              resourceGroupName: '$(resourceGroup)'
+              location: 'australiacentral'
+              templateLocation: 'Linked artifact'
+              csmFile: 'infra/webapp-docker-pipeline.bicep'
+              overrideParameters: >
+                -webAppName $(webAppName)
+                -acrName $(acrName)
+                -imageNameAndTag "$(imageRepository):$(imageTag)"
+              deploymentMode: 'Incremental'
+              deploymentOutputs: 'bicepOutputs'
+            # Hinweis: Die ACR-Pull-Rollenzuweisung passiert jetzt DIREKT
+            # im Bicep-Template (webapp-docker-pipeline.bicep), weil ACR
+            # und Web-App in derselben Resource Group liegen (rg-eshop-iac-lab).
+            # Kein separater CLI-Schritt mehr noetig.
+
+          - task: AzureCLI@2
+            displayName: 'Restart Web App'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az webapp restart --name $(webAppName) --resource-group $(resourceGroup)
